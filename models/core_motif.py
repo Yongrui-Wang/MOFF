@@ -100,10 +100,10 @@ class GNNQFunction(nn.Module):
         vocab_size = len(FRAG_VOCAB)
         paper_indices = None
         if paper_vocab:
-            # v1.0-jcim2025 had duplicate rows 13 (linker), 53 and 58
+            # The original libraries contained duplicate rows 13 (linker), 53 and 58
             # (othergroup). Keep each motif's first column in the original Q input.
             if VOCAB_NUM not in ([34, 48, 17, 58], [34, 48, 58]):
-                raise ValueError("Paper checkpoints require the bundled fragment libraries")
+                raise ValueError("Legacy checkpoints require the bundled fragment libraries")
             vocab_size += 3
             other_start = vocab_size - 60
             duplicates = {34 + 12, other_start + 52, other_start + 57}

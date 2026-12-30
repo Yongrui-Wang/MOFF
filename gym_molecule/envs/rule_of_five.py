@@ -1,30 +1,16 @@
-import rdkit
 from rdkit import Chem
-from rdkit.Chem import Lipinski, Descriptors,Crippen
+from rdkit.Chem import Lipinski, Descriptors, Crippen
+
 
 def rule_of_five(smis):
-      scores = []
-      if len(smis) > 1:
-            for smi in smis:
-                  mol = Chem.MolFromSmiles(smi)
-                  wm = Descriptors.MolWt(mol)
-                  hd = Lipinski.NumHDonors(mol)
-                  ha = Lipinski.NumHAcceptors(mol)
-                  logp = Crippen.MolLogP(mol)
-                  nrb = Lipinski.NumRotatableBonds(mol)
-                  score = scoring(wm, hd, ha, logp, nrb)
-                  scores.append(score)
-      else:
-            mol = Chem.MolFromSmiles(smis)
-            wm = Descriptors.MolWt(mol)
-            hd = Lipinski.NumHDonors(mol)
-            ha = Lipinski.NumHAcceptors(mol)
-            logp = Crippen.MolLogP(mol)
-            nrb = Lipinski.NumRotatableBonds(mol)
-            scores = scoring(wm, hd, ha, logp, nrb)
-      # print('smi: {} \n Mol_Weight: {} \n HDonor: {} \n HAcceptors: {} \n SLogp: {} \n RotatableBonds: {} '
-      #       .format(smi, wm, hd, ha, logp, nrb))
-      return scores
+    scores = []
+    for smi in smis:
+        mol = Chem.MolFromSmiles(smi)
+        scores.append(scoring(Descriptors.MolWt(mol), Lipinski.NumHDonors(mol),
+                              Lipinski.NumHAcceptors(mol), Crippen.MolLogP(mol),
+                              Lipinski.NumRotatableBonds(mol)))
+    return scores
+
 
 def scoring(wm,hd,ha,logp,nrb):
       score = 0

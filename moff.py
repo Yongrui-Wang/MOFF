@@ -24,6 +24,7 @@ from gym_molecule.envs.env_utils_graph import FRAG_VOCAB, ATOM_VOCAB, FRAG_VOCAB
 from sklearn.preprocessing import MinMaxScaler
 from tqdm import tqdm
 
+
 def delete_multiple_element(list_object, indices):
     indices = sorted(indices, reverse=True)
     for idx in indices:
@@ -37,6 +38,29 @@ def get_att_points(mol):
         if a.GetSymbol() == '*':
             att_points.append(a.GetIdx())
     return att_points
+
+
+def lipinski_reward(ds, qed, sa, ds_history, sa_history):
+    """Bound each standardized score and keep failed docking results at zero."""
+    def scale(values, history, direction):
+        reference = np.asarray(history, dtype=float)
+        reference = reference[np.isfinite(reference)]
+        if not reference.size:
+            return np.full_like(values, 0.5, dtype=float)
+        std = reference.std()
+        z = (values - reference.mean()) / (std if std > 1e-8 else 1.0)
+        return 1.0 / (1.0 + np.exp(-direction * np.clip(z, -30, 30)))
+
+    valid = (ds != 0) & np.isfinite(ds) & np.isfinite(qed) & np.isfinite(sa)
+    reward = 10 * scale(ds, ds_history, 1) * qed * scale(sa, sa_history, -1)
+    return np.where(valid, reward, 0.0)
+
+
+def action_log_prob(log_probs, actions, dims):
+    """Sum the three selected conditional log probabilities for each transition."""
+    actions = actions.reshape(-1, 3).long()
+    return sum(head.gather(1, actions[:, i:i+1]).squeeze(1)
+               for i, head in enumerate(log_probs.split(dims, dim=1)))
 
 
 class ReplayBuffer:
@@ -74,39 +98,29 @@ class ReplayBuffer:
         self.beta_start = 0.4
         self.beta_frames = int(1e5)
 
+    def _list_buffers(self):
+        return (self.obs_buf, self.obs2_buf, self.ac_prob_buf, self.log_ac_prob_buf,
+                self.ac_first_buf, self.ac_second_buf, self.ac_third_buf, self.o_embeds_buf, self.n)
+
     def store(self, obs, act, rew, next_obs, done, ac_prob, log_ac_prob, \
               ac_first_prob, ac_second_hot, ac_third_prob, \
               o_embeds, sampling_score, n):
-        if self.size == self.max_size:
-            self.obs_buf.pop(0)
-            self.obs2_buf.pop(0)
-
-            self.ac_prob_buf.pop(0)
-            self.log_ac_prob_buf.pop(0)
-
-            self.ac_first_buf.pop(0)
-            self.ac_second_buf.pop(0)
-            self.ac_third_buf.pop(0)
-
-            self.o_embeds_buf.pop(0)
-
-        self.obs_buf.append(obs)
-        self.obs2_buf.append(next_obs)
-
-        self.ac_prob_buf.append(ac_prob)
-        self.log_ac_prob_buf.append(log_ac_prob)
-
-        self.ac_first_buf.append(ac_first_prob)
-        self.ac_second_buf.append(ac_second_hot)
-        self.ac_third_buf.append(ac_third_prob)
-        self.o_embeds_buf.append(o_embeds)
+        # Lists and arrays must overwrite the same physical slot on wraparound.
+        if self.size == self.max_size and self.ptr in self.done_location:
+            # Keep the reward batch in episode order even if a pending sample expired.
+            self.done_location[self.done_location.index(self.ptr)] = None
+        values = (obs, next_obs, ac_prob, log_ac_prob, ac_first_prob, ac_second_hot,
+                  ac_third_prob, o_embeds, n)
+        for buf, value in zip(self._list_buffers(), values):
+            if self.size == self.max_size:
+                buf[self.ptr] = value
+            else:
+                buf.append(value)
 
         self.act_buf[self.ptr] = act
         self.rew_buf[self.ptr] = rew
         self.done_buf[self.ptr] = done
         self.sampling_buf[self.ptr] = sampling_score
-
-        self.n.append(n)
 
         if done:
             self.done_location.append(self.ptr)
@@ -114,45 +128,44 @@ class ReplayBuffer:
         self.size = min(self.size + 1, self.max_size)
 
     def rew_store(self, rew, intr_rew, batch_size=32):
+        """Apply delayed rewards and discard failed terminal transitions."""
+        rew = np.asarray(rew).reshape(-1)
+        intr_rew = np.asarray(intr_rew).reshape(-1)
+        if not len(rew) == len(intr_rew) == len(self.done_location):
+            raise ValueError("Expected one reward and priority per completed episode")
 
-        """
-            rew_store for intrinsic reward as
-        """
-        # print('intr rew', intr_rew.shape)
+        zero_ptrs = set()
+        for idx, reward, priority in zip(self.done_location, rew, intr_rew):
+            if idx is None:
+                continue
+            if reward == 0:
+                zero_ptrs.add(idx)
+            else:
+                self.rew_buf[idx] += reward
+                self.sampling_buf[idx] = priority
+        self.done_location.clear()
+        if not zero_ptrs:
+            return
 
-        done_location_np = np.array(self.done_location)
-        zeros = np.where(rew == 0.0)[0]
-        nonzeros = np.where(rew != 0.0)[0]
-        zero_ptrs = done_location_np[zeros]
+        # Compact in FIFO order without shrinking the preallocated NumPy arrays.
+        oldest = self.ptr if self.size == self.max_size else 0
+        keep = np.delete(np.arange(self.size), list(zero_ptrs))
+        oldest -= sum(i < oldest for i in zero_ptrs)
+        for buf in self._list_buffers():
+            delete_multiple_element(buf, zero_ptrs)
+            if oldest:
+                buf[:] = buf[oldest:] + buf[:oldest]
+        keep = np.roll(keep, -oldest)
+        for buf in (self.act_buf, self.rew_buf, self.done_buf, self.sampling_buf):
+            buf[:len(keep)] = buf[keep]
+        self.size = self.ptr = len(keep)
 
-        done_location_np = done_location_np[nonzeros]
-        rew = rew[nonzeros]
-        intr_rew = intr_rew[nonzeros]
-
-        if len(self.done_location) > 0:
-            self.rew_buf[done_location_np] += rew
-            self.sampling_buf[done_location_np] = intr_rew
-            self.done_location = []
-
-        self.act_buf = np.delete(self.act_buf, zero_ptrs, axis=0)
-        self.rew_buf = np.delete(self.rew_buf, zero_ptrs)
-        self.done_buf = np.delete(self.done_buf, zero_ptrs)
-        self.sampling_buf = np.delete(self.sampling_buf, zero_ptrs)
-
-        delete_multiple_element(self.obs_buf, zero_ptrs.tolist())
-        delete_multiple_element(self.obs2_buf, zero_ptrs.tolist())
-
-        delete_multiple_element(self.ac_prob_buf, zero_ptrs.tolist())
-        delete_multiple_element(self.log_ac_prob_buf, zero_ptrs.tolist())
-
-        delete_multiple_element(self.ac_first_buf, zero_ptrs.tolist())
-        delete_multiple_element(self.ac_second_buf, zero_ptrs.tolist())
-        delete_multiple_element(self.ac_third_buf, zero_ptrs.tolist())
-
-        delete_multiple_element(self.o_embeds_buf, zero_ptrs.tolist())
-
-        self.size = min(self.size - len(zero_ptrs), self.max_size)
-        self.ptr = (self.ptr - len(zero_ptrs)) % self.max_size
+    def _sampling_weights(self, scores):
+        weights = self.scaler.fit_transform(scores.reshape(-1, 1)).reshape(-1)
+        total = weights.sum()
+        if total == 0:
+            return np.full_like(weights, 1.0 / len(weights))
+        return weights / total
 
     def sample_batch(self, device, t, batch_size=32):
 
@@ -160,8 +173,7 @@ class ReplayBuffer:
         sampling_score = deepcopy(self.sampling_buf[:self.size]) ** self.alpha
 
         # Normalize importance_sampling weight
-        sampling_score = self.scaler.fit_transform(sampling_score.reshape(-1, 1))  # Min-max scaler for sum to one
-        sampling_score = (sampling_score / sampling_score.sum()).reshape(-1)
+        sampling_score = self._sampling_weights(sampling_score)
 
         idxs = np.random.choice([i for i in range(len(sampling_score))],
                                 size=batch_size, p=sampling_score)
@@ -173,8 +185,7 @@ class ReplayBuffer:
         beta = self.beta_by_frame(t)
         sampling_score_batch = (t * sampling_score_batch + 1e-12) ** (-beta)
         # normalize importance
-        sampling_score_batch = self.scaler.fit_transform(sampling_score_batch.reshape(-1, 1))
-        sampling_score_batch = (sampling_score_batch / sampling_score_batch.sum()).reshape(-1)
+        sampling_score_batch = self._sampling_weights(sampling_score_batch)
         sampling_score_batch = torch.as_tensor(sampling_score_batch, dtype=torch.float32).to(device)
         obs_batch = [self.obs_buf[idx] for idx in idxs]
         obs2_batch = [self.obs2_buf[idx] for idx in idxs]
@@ -288,7 +299,7 @@ class sac:
         self.update_after = update_after
         self.update_every = update_every
         self.update_freq = update_freq
-        self.docking_every = int(update_every / 2)
+        self.docking_every = max(1, update_every // 2)
         self.save_freq = save_freq
         self.train_alpha = train_alpha
 
@@ -316,7 +327,6 @@ class sac:
 
         # Create actor-critic module and target networks
         self.ac = actor_critic(self.env, args).to(args.device)
-        self.ac_targ = deepcopy(self.ac).to(args.device).eval()
 
         self.munchausen = args.munchausen
         self.m_tau = 0.03
@@ -329,9 +339,16 @@ class sac:
 
         if args.load == 1:
             fname = args.name_full_load
-            self.ac.load_state_dict(torch.load(fname))
-            self.ac_targ = deepcopy(self.ac).to(args.device)
+            state = torch.load(fname, map_location=self.device)
+            if (isinstance(self.ac, core.GNNActorCritic) and
+                    state['q1.qpred_layer.0.weight'].size(1) == self.ac.q1.d + 3):
+                self.ac.q1 = core.GNNQFunction(args, paper_vocab=True).to(self.device)
+                self.ac.q2 = core.GNNQFunction(args, paper_vocab=True).to(self.device)
+            self.ac.load_state_dict(state)
             print(f"loaded model {fname} successfully")
+        else:
+            self.ac.apply(xavier_normal_init)
+        self.ac_targ = deepcopy(self.ac).eval()
 
         # Freeze target networks with respect to optimizers (only update via polyak averaging)
         for p in self.ac_targ.parameters():
@@ -396,9 +413,6 @@ class sac:
         self.lipinski = args.lipinski_rew
         self.t = 0
 
-        # self.ac.apply(xavier_uniform_init)
-        self.ac.apply(xavier_normal_init)
-        # self.ac.apply(initialize_parameters)
         print("p_p_num:",sum(p.numel() for p in self.p_params if p.requires_grad),"/",
               "q_p_num:",sum(p.numel() for p in self.q_params if p.requires_grad),"/",
               "emb_p_num:",sum(p.numel() for p in self.emb_params if p.requires_grad),"/",
@@ -411,46 +425,40 @@ class sac:
         tm = time.localtime(time.time())
         self.init_tm = time.strftime('_%Y-%m-%d_%I.%M.%S-%p', tm)
 
+    def _alpha(self):
+        return float(np.clip(self.log_alpha.exp().item(), self.alpha_min, self.alpha_max))
+
     def compute_loss_q(self, data):
-        # munchausen项需要在此采样当前的action_probs，当前只用采用ac_second 就够了
-
-        ac_first, ac_second, ac_third, log_ac_prob = data['ac_first'], data['ac_second'], data['ac_third'], data[
-            'log_ac_prob']
+        ac_first, ac_second, ac_third = data['ac_first'], data['ac_second'], data['ac_third']
         sampling_score = data['sampling_score']
-        # # Importance corrections
-
         self.ac.q1.train()
         self.ac.q2.train()
-        o = data['obs']
-
-        _, _, o_g_emb = self.ac.embed(o)
-        q1 = self.ac.q1(o_g_emb, ac_first, ac_second, ac_third).squeeze()
-        q2 = self.ac.q2(o_g_emb.detach(), ac_first, ac_second, ac_third).squeeze()
-
-        # Target actions come from *current* policy
-        o2 = data['obs2']
-        r, d = data['rew'], data['done']
+        _, _, o_g_emb = self.ac.embed(data['obs'])
+        q1 = self.ac.q1(o_g_emb, ac_first, ac_second, ac_third).squeeze(-1)
+        q2 = self.ac.q2(o_g_emb.detach(), ac_first, ac_second, ac_third).squeeze(-1)
 
         with torch.no_grad():
-            o2_g, o2_n_emb, o2_g_emb = self.ac.embed(o2)
-            cands = self.ac.embed(self.ac.pi.cand)
-            a2, (a2_prob, log_a2_prob), (ac2_first, ac2_second, ac2_third) = self.ac.pi(o2_g_emb, o2_n_emb, o2_g, cands,
-                                                                                        data['n'])
-            # Target Q-values
-            q1_targ_next = self.ac_targ.q1(o2_g_emb, ac2_first, ac2_second, ac2_third)
-            q2_targ_next = self.ac_targ.q2(o2_g_emb, ac2_first, ac2_second, ac2_third)
-            q_pi_targ = torch.min(q1_targ_next, q2_targ_next).squeeze()
-            log_ac_prob = torch.stack(log_ac_prob).squeeze()
-            if bool(self.munchausen):
-                # print('using munchausen')
-                ### 需要更改，这里是log_ac_prob
-                log_pi_a = self.m_tau * log_ac_prob.mean(1)
+            backup = data['rew'].clone()
+            if self.munchausen:
+                log_probs = torch.cat(data['log_ac_prob'], dim=0)
+                log_pi_a = action_log_prob(log_probs, data['act'], self.action_dims)
+                backup += self.m_alpha * (self.m_tau * log_pi_a).clamp(self.lo, 0)
 
-                munchausen_reward = r + self.m_alpha * torch.clamp(log_pi_a, min=self.lo, max=0)
-                backup = munchausen_reward + self.gamma * (1 - d) * q_pi_targ  # Bellman backup
-            else:
-                # print('without munchausen')
-                backup = r + self.gamma * (1 - d) * q_pi_targ
+            # Terminal graphs may have no attachment point and never bootstrap.
+            live = (data['done'] == 0).nonzero(as_tuple=True)[0]
+            if live.numel():
+                indices = live.tolist()
+                o2 = [data['obs2'][i] for i in indices]
+                next_steps = [data['n'][i] + 1 for i in indices]
+                g, nodes, graphs = self.ac.embed(o2)
+                cands = self.ac.embed(self.ac.pi.cand)
+                a2, (_, log_a2_prob), heads = self.ac.pi(graphs, nodes, g, cands, next_steps)
+                q1_next = self.ac_targ.q1(graphs, *heads)
+                q2_next = self.ac_targ.q2(graphs, *heads)
+                q_next = torch.minimum(q1_next, q2_next).squeeze(-1)
+                log_pi_next = action_log_prob(log_a2_prob, a2, self.action_dims)
+                backup[live] += self.gamma * (q_next - self._alpha() * log_pi_next)
+
         # MSE loss against Bellman backup
 
         loss_q1 = ((q1 - backup) ** 2 * sampling_score).mean()
@@ -478,58 +486,25 @@ class sac:
         q2_pi = self.ac.q2(o_g_emb, ac_first, ac_second, ac_third)
         q_pi = torch.min(q1_pi, q2_pi)
 
-        ac_prob_sp = torch.split(ac_prob, self.action_dims, dim=1)
-        log_ac_prob_sp = torch.split(log_ac_prob, self.action_dims, dim=1)
-
-        # loss_policy = torch.mean(-q_pi)
-        # loss_policy = torch.mean(-q_pi * sampling_score)  # sampling_score --> intr_rew
-        loss_policy = torch.mean(-q_pi.squeeze() * sampling_score)
-        # Entropy-regularized policy loss
-        alpha = min(self.log_alpha.exp().item(), self.alpha_max)
-        alpha = max(self.log_alpha.exp().item(), self.alpha_min)
-
-        loss_entropy = 0
-        loss_alpha = 0
-        # # OG version
-
-        # New version
-        ent_weight = [1, 1, 1]
-        # get ac1 x ac2 x ac3
-
-        ac_prob_comb = torch.einsum('by, bz->byz', ac_prob_sp[1], ac_prob_sp[2]).reshape(self.batch_size,
-                                                                                         -1)  # (bs , 73 x 40)
-        ac_prob_comb = torch.einsum('bx, bz->bxz', ac_prob_sp[0], ac_prob_comb).reshape(self.batch_size,
-                                                                                        -1)  # (bs , 40 x 73 x 40)
-        # order by (a1, b1, c1) (a1, b1, c2)! Be advised!
-
-        log_ac_prob_comb = log_ac_prob_sp[0].reshape(self.batch_size, self.action_dims[0], 1, 1).repeat(
-            1, 1, self.action_dims[1], self.action_dims[2]).reshape(self.batch_size, -1) \
-                           + log_ac_prob_sp[1].reshape(self.batch_size, 1, self.action_dims[1], 1).repeat(
-            1, self.action_dims[0], 1, self.action_dims[2]).reshape(self.batch_size, -1) \
-                           + log_ac_prob_sp[2].reshape(self.batch_size, 1, 1, self.action_dims[2]).repeat(
-            1, self.action_dims[0], self.action_dims[1], 1).reshape(self.batch_size, -1)
-
-        loss_entropy = ((alpha * ac_prob_comb * log_ac_prob_comb).sum(dim=1) * sampling_score).mean()
-        loss_alpha = -(sampling_score * self.log_alpha.to(self.device) * \
-                       ((ac_prob_comb * log_ac_prob_comb).sum(dim=1) + self.target_entropy).detach()).mean()
-
-        # loss_policy = torch.mean(-q_pi.squeeze() * sampling_score)
-        # loss_policy = torch.mean(-q_pi * sampling_score)
-        # loss_policy = (ac_prob_comb * (-q_pi.squeeze() * sampling_score).unsqueeze(1)).sum(dim=1).mean()
-        # print('loss policy', loss_policy)
-        # print('loss entropy', loss_entropy)
-        # print('loss_alpha', loss_alpha)
+        loss_policy = torch.mean(-q_pi.squeeze(-1) * sampling_score)
+        alpha = self._alpha()
+        # The three heads are normalized separately. Their entropies add, avoiding
+        # a batch x 40 x vocabulary x 40 Cartesian product.
+        expected_log_pi = (ac_prob * log_ac_prob).sum(dim=1)
+        loss_entropy = (alpha * expected_log_pi * sampling_score).mean()
+        loss_alpha = -(sampling_score * self.log_alpha.to(self.device) *
+                       (expected_log_pi + self.target_entropy).detach()).mean()
 
         # Record things
         if self.writer is not None:
-            self.writer.add_scalar("Entropy", sum(-(x * ac_prob_sp[i]).mean() for i, x in enumerate(log_ac_prob_sp)),
+            self.writer.add_scalar("Entropy", -expected_log_pi.mean(),
                                    self.iter_so_far)
             self.writer.add_scalar("Alpha", alpha, self.iter_so_far)
 
         return loss_entropy, loss_policy, loss_alpha, q_pi
 
     def compute_intr_loss_rew(self, ob, rew):
-        pred = self.ac.p(ob).squeeze()
+        pred = self.ac.p(ob).squeeze(-1)
         rew = torch.tensor(rew).to(self.device).float()
         rew_intr = torch.abs(pred - rew).cpu().detach().numpy()
         loss_p = self.L2_loss(pred, rew).float()
@@ -537,8 +512,8 @@ class sac:
 
     def compute_intr_rew(self, ob, rew):
         with torch.no_grad():
-            pred = self.ac.p(ob).squeeze()
-            rew = rew.clone().detach().to(self.device).float()
+            pred = self.ac.p(ob).squeeze(-1)
+            rew = rew.detach().to(self.device).float().reshape(-1)
             rew_intr = torch.abs(pred - rew).cpu().detach().numpy()
         return rew_intr
 
@@ -619,7 +594,6 @@ class sac:
         # Finally, update target networks by polyak averaging.
 
         with torch.no_grad():
-            self.ac_targ.load_state_dict(self.ac.state_dict())
             for p, p_targ in zip(self.ac.parameters(), self.ac_targ.parameters()):
                 # NB: We use an in-place operations "mul_", "add_" to update target
                 # params, as opposed to "mul" and "add", which would make new tensors.
@@ -632,26 +606,18 @@ class sac:
     def train(self):
         # Prepare for interaction with environment
         total_steps = self.steps_per_epoch * self.epochs
-        start_time = time.time()
-
-        o, ep_ret, ep_len = self.env.reset(), 0, 0
-        # ep_len_batch = 0
+        o = self.env.reset()
         ob_list = []
-        # r_list = []
-        # d_list = []
-        o_embed_list = []
-
+        use_predictor = self.active_learning in ("freed_pe", "kingrose", "moff")
         DSs, SAs = [], []
 
         # Main loop: collect experience in env and update/log each epoch
         for t in range(total_steps):
-            s = time.time()
             self.t = t
             with torch.no_grad():
                 cands = self.ac.embed(self.ac.pi.cand)
                 o_embeds = self.ac.embed([o])
                 o_g, o_n_emb, o_g_emb = o_embeds
-                a1 = time.time()
                 if t > self.start_steps:
                     ac, (ac_prob, log_ac_prob), (ac_first, ac_second, ac_third) = \
                         self.ac.pi(o_g_emb, o_n_emb, o_g, cands, self.env.n)
@@ -661,123 +627,74 @@ class sac:
                     (ac_prob, log_ac_prob), (ac_first, ac_second, ac_third) = \
                         self.ac.pi.sample(ac[0], o_g_emb, o_n_emb, o_g, cands, self.env.n)
                     # print(ac, 'sample')
-            a2 = time.time()
-            # Step the env
-            o2, r, d, info = self.env.step(ac)
-            a3 = time.time()
-            if d and self.active_learning is not None:
-                ob_list.append(o)
-                o_embed_list.append(o_g_emb)
-
-            r_d = info['stop']
-
-            # Store experience to replay buffer
-            # Problems: attachment points may not exists in o2
-            # Only store Obs where attachment point exits in o2
-
-            if any(o2['att']):
-                # # Acquire sampling scores
+            if torch.is_tensor(ac):
+                ac = ac.detach().cpu().numpy()
+            step = self.env.n
+            o2, r, d, _ = self.env.step(ac)
+            priority = 1.0
+            if use_predictor and not d:
                 with torch.no_grad():
-                    q_pred = min(self.ac.q1(o_g_emb, ac_first, ac_second, ac_third), \
-                                 self.ac.q2(o_g_emb, ac_first, ac_second, ac_third))
-                    intr_rew = self.compute_intr_rew([o], q_pred)
+                    q_pred = torch.minimum(self.ac.q1(o_g_emb, ac_first, ac_second, ac_third),
+                                           self.ac.q2(o_g_emb, ac_first, ac_second, ac_third))
+                    priority = self.compute_intr_rew([o], q_pred).item()
 
-                if type(ac) == np.ndarray:
-                    self.replay_buffer.store(o, ac, r, o2, r_d,
-                                             ac_prob, log_ac_prob, ac_first, ac_second, ac_third,
-                                             o_embeds, intr_rew, self.env.n - 1)
-                else:
-                    self.replay_buffer.store(o, ac.detach().cpu().numpy(), r, o2, r_d,
-                                             ac_prob, log_ac_prob, ac_first, ac_second, ac_third,
-                                             o_embeds, intr_rew, self.env.n - 1)
-
-            # Super critical, easy to overlook step: make sure to update
-            # most recent observation!
-            o = o2
-
-            # End of trajectory handling
-            if get_att_points(self.env.mol) == []:  # Temporally force attachment calculation
-                d = True
-            if not any(o2['att']):
-                d = True
-
+            self.replay_buffer.store(o, ac[0], r, o2, d, ac_prob, log_ac_prob,
+                                     ac_first, ac_second, ac_third, o_embeds, priority, step)
             if d:
-                o, ep_ret, ep_len = self.env.reset(), 0, 0
+                # The docking score describes the graph after the final addition.
+                ob_list.append(o2)
                 self.ep_so_far += 1
+                o = self.env.reset()
+            else:
+                o = o2
 
-            if t > 1 and t % self.docking_every == 0 and self.env.smile_list != []:
+            dock_now = (t > 1 and t % self.docking_every == 0) or t == total_steps - 1
+            if dock_now and self.env.smile_list:
                 n_smi = len(self.env.smile_list)
-                # print('=================== num smiles : ', n_smi)
-                # print('=================== t : ', t)
-                if n_smi > 0:
-                    if self.lipinski:
-                        DS = self.env.reward_batch()
-                        QED, SA = self.env.SAandQEDscores()
-                        if t <= self.update_after:
-                            DSs.extend(DS)
-                            SAs.extend(SA)
-                        else:
-                            print("DSmean, DSstd:", np.array(DSs).mean(), np.array(DSs).std())
-                            print("SAmean, SAstd:", np.array(SAs).mean(), np.array(SAs).std())
-                        # 记录为都记录，但是奖励函数只使用结果
-                        normalized_DS = (DS-np.array(DSs).mean())/np.array(DSs).std()
-                        normalized_SA = (SA-np.array(SAs).mean())/np.array(SAs).std()
-                        ext_rew = (normalized_DS * QED * -normalized_SA) * 10
-                    else:
-                        ext_rew = self.env.reward_batch()
+                if n_smi != len(ob_list) or n_smi != len(self.replay_buffer.done_location):
+                    raise ValueError("Terminal graphs and pending docking samples are out of sync")
+                DS = np.asarray(self.env.reward_batch())
+                if len(DS) != n_smi:
+                    raise ValueError("Expected one docking result per molecule")
+                if self.lipinski:
+                    QED, SA = self.env.SAandQEDscores()
+                    if t <= self.update_after or not DSs:
+                        valid = (DS != 0) & np.isfinite(DS) & np.isfinite(SA)
+                        DSs.extend(DS[valid])
+                        SAs.extend(SA[valid])
+                    ext_rew = lipinski_reward(DS, QED, SA, DSs, SAs)
+                else:
+                    ext_rew = DS
 
-                    if self.active_learning == "freed_pe" or 'kingrose':
-                        ave_p_grads=[]
-                        # Version 2: update on instances with rewards, infer sampling scores on all instances
-                        for e in self.emb_params:
-                            e.requires_grad = False
-                        # update MC dropout module
-                        # print('ob list', len(ob_list))
-                        # print('ext rew', len(ext_rew))
-
-                        loss_p, intr_rew = self.compute_intr_loss_rew(ob_list, ext_rew)
-                        if not torch.isnan(loss_p).any():  # reward_prediction迭代
-                            self.p_optimizer.zero_grad()
-                            loss_p.backward()
-                            clip_grad_norm_(self.p_params, 5)
-                            self.p_optimizer.step()
-                            self.p_scheduler.step(loss_p)
-                            for p in self.p_params:
-                                    ave_p_grads.append(p.grad.abs().mean().item())
+                if use_predictor:
+                    loss_p, intr_rew = self.compute_intr_loss_rew(ob_list, ext_rew)
+                    if torch.isfinite(loss_p):
+                        self.p_optimizer.zero_grad()
+                        loss_p.backward()
+                        clip_grad_norm_(self.p_params, 5)
+                        self.p_optimizer.step()
+                        self.p_scheduler.step(loss_p)
+                        if self.writer:
                             self.writer.add_scalar("loss_Actives", loss_p.item(), self.iter_so_far)
                             self.writer.add_scalar("EpActiveRet", intr_rew.mean(), self.iter_so_far)
-                            # print("loss_p: {}".format(round(loss_p.item(), 4)),",",
-                            #       "p_lr {:.3g}".format(self.p_optimizer.param_groups[-1]["lr"]),',',
-                            #       "p_grad {:.4g}".format(np.array(ave_p_grads).mean()))
-                        for e in self.emb_params:
-                            e.requires_grad = True
+                else:
+                    intr_rew = np.ones_like(ext_rew)
 
-                    ob_list = []
-                    o_embed_list = []
-                    r_batch = ext_rew
-                    # self.replay_buffer.rew_store(r_batch, intr_rew, self.docking_every)
-                    self.replay_buffer.rew_store(r_batch, intr_rew, self.docking_every)
-
-                    with open(self.fname[:-3] + self.init_tm + '.csv', 'a') as f:
-                        for i in range(n_smi):
-                            if self.lipinski:
-                                str = f'{self.env.smile_list[i]},{DS[i]},{np.round(QED[i], 3)},{np.round(SA[i], 3)},{np.round(ext_rew[i], 3)},{t}' + '\n'
-                            else:
-                                str = f'{self.env.smile_list[i]},{ext_rew[i]},{t}' + '\n'
-                            f.write(str)
-                    if self.writer:
-                        n_nonzero_smi = np.count_nonzero(ext_rew)
-                        self.writer.add_scalar("EpRet", sum(ext_rew) / n_nonzero_smi, self.iter_so_far)
-                    self.env.reset_batch()
-                    ep_len_batch = 0
+                self.replay_buffer.rew_store(ext_rew, intr_rew, self.docking_every)
+                ob_list.clear()
+                with open(self.fname[:-3] + self.init_tm + '.csv', 'a') as f:
+                    for i, smi in enumerate(self.env.smile_list):
+                        if self.lipinski:
+                            f.write(f'{smi},{DS[i]},{QED[i]:.3f},{SA[i]:.3f},{ext_rew[i]:.3f},{t}\n')
+                        else:
+                            f.write(f'{smi},{ext_rew[i]},{t}\n')
+                if self.writer:
+                    n_nonzero_smi = np.count_nonzero(ext_rew)
+                    self.writer.add_scalar("EpRet", sum(ext_rew) / max(1, n_nonzero_smi), self.iter_so_far)
+                self.env.reset_batch()
 
             # Update handling
-            if t >= self.update_after and t % self.update_every == 0:
-                if t > self.start_steps:
-                    print("==========================================")
-                    os.system("python3 molecule_gen/enrichment_running.py "
-                              +self.fname[:-3]+self.init_tm+'.csv')
-                    print("==========================================")
+            if self.replay_buffer.size and t >= self.update_after and t % self.update_every == 0:
                 print('------update {}-------'.format(t))
 
                 t_update = time.time()
@@ -786,21 +703,20 @@ class sac:
                     batch = self.replay_buffer.sample_batch(self.device, self.t, self.batch_size)
 
                     self.update(data=batch, j=j)
-                    e_update = time.time()
 
-                    # update uncertainty loss 
+                    if not use_predictor:
+                        continue
                     with torch.no_grad():
                         _, _, o_g_pred = self.ac.embed(batch['obs'])
-                        q_pred = torch.min(torch.stack(
-                            [self.ac.q1(o_g_pred, batch['ac_first'], batch['ac_second'], batch['ac_third']),
-                             self.ac.q2(o_g_pred, batch['ac_first'], batch['ac_second'], batch['ac_third'])], dim=0)
-                            , dim=0)[0].squeeze()
-                        priorities = self.compute_intr_rew(batch['obs'], q_pred) * \
-                                     (-batch['done'].float().cpu().numpy() + 1) + \
-                                     self.compute_intr_rew(batch['obs'], batch['rew']) * \
-                                     batch['done'].float().cpu().numpy()
-                        idxs = batch['idxs']
-                        self.replay_buffer.update_priorities(idxs, priorities)
+                        heads = (batch['ac_first'], batch['ac_second'], batch['ac_third'])
+                        q_pred = torch.minimum(self.ac.q1(o_g_pred, *heads),
+                                               self.ac.q2(o_g_pred, *heads)).squeeze(-1)
+                        terminal = batch['done'].bool()
+                        targets = torch.where(terminal, batch['rew'], q_pred)
+                        observations = [o2 if done else o for o, o2, done in
+                                        zip(batch['obs'], batch['obs2'], terminal.tolist())]
+                        priorities = self.compute_intr_rew(observations, targets)
+                        self.replay_buffer.update_priorities(batch['idxs'], priorities)
                     if (j+1) % 257 == 0:
                         print('update2 time: {}'.format(round((time.time() - s_update), 4)))
                         print("------------------------------------------")
@@ -819,6 +735,3 @@ class sac:
                 torch.save(self.ac.state_dict(), fname + "_rl")
                 print('model saved!', fname)
             self.iter_so_far += 1
-
-            a4 = time.time()
-

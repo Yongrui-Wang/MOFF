@@ -17,7 +17,7 @@
 #
 from __future__ import print_function
 
-from rdkit import Chem
+from rdkit import Chem, RDConfig
 from rdkit.Chem import rdMolDescriptors
 from rdkit.six.moves import cPickle
 from rdkit.six import iteritems
@@ -36,6 +36,8 @@ def readFragmentScores(name='fpscores'):
   # generate the full path filename:
   if name == "fpscores":
     name = op.join(op.dirname(__file__), name)
+    if not op.isfile(name + '.pkl.gz'):
+      name = op.join(RDConfig.RDContribDir, 'SA_Score', 'fpscores')
   _fscores = cPickle.load(gzip.open('%s.pkl.gz' % name))
   outDict = {}
   for i in _fscores:

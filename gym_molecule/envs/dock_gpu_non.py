@@ -82,23 +82,12 @@ class autodock_gpu(object):
         # adgpu_run_line += '-a {} '.format(3)
         adgpu_run_line += '-x 1 '
         adgpu_run_line += '-s {} '.format(42)
-        result = subprocess.check_output(adgpu_run_line.split(),
-                                         stderr=subprocess.STDOUT,
-                                         universal_newlines=True)
-
-
-        tree = ET.parse(r"{}".format(ligand_xml_file))
-        root = tree.getroot()
-        free_energy_o = root.find("runs").find("run").find('free_NRG_binding')
-        free_energy = [free_energy_o.text]
-
-        result_lines = result.split('\n')
-        lis = result_lines[-13].split()
-        affinity_list = [lis[4]]
-
-
-        return free_energy
-
+        subprocess.check_output(adgpu_run_line.split(), stderr=subprocess.STDOUT)
+        root = ET.parse(ligand_xml_file).getroot()
+        energies = root.findall(".//runs/run/free_NRG_binding")
+        if not energies:
+            raise ValueError(f"No binding energies in {ligand_xml_file}")
+        return [min(float(node.text) for node in energies)]
 
     def docking_sub(self, q, return_dict, sub_id=0):
 

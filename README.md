@@ -6,6 +6,23 @@ Small-molecule drugs play a critical role in cancer therapy by selectively targe
 
 ---
 
+## Updates / Changelog
+
+### v1.0-jcim2025
+
+The annotated tag `v1.0-jcim2025` identifies the original code for the JCIM 2025 paper at commit `84dd8c2`. Use this snapshot to inspect the implementation behind the published tables.
+
+### Current development version
+
+- Fixed GCN neighborhood aggregation, fragment sampling, action masking by step, SAC entropy and Munchausen targets, Polyak averaging, and checkpoint initialization.
+- Aligned replay entries with delayed docking rewards. Episodes now end on the last fragment addition or when no attachment sites remain.
+- Fixed placeholder handling, covalent addition sites, single-molecule scoring, GPU selection, and selection of the lowest binding energy across all AutoDock-GPU runs.
+- Removed three duplicate fragment entries. For checkpoints from the paper with the bundled libraries, `--load=1` preserves the original critic dimensions and maps each retained motif to its first original column.
+
+**Results from new runs may differ from the published tables**, even with the same seed and command line.
+
+With `--lipinski_rew=1`, the reward is `10 × sigmoid(z(DS)) × QED × sigmoid(-z(SA))`. DS is the negated docking energy. Standardization uses the warm-up scores and a unit scale for constant scores. Failed docking results keep a zero reward. Both example scripts leave this option disabled.
+
 ## Environment Setup
 
 Install required dependencies using the provided `environment.yml` file:
@@ -15,6 +32,8 @@ conda env create -f environment.yml
 conda activate moff
 ```
 This project also requires AutoDock-GPU for docking. Follow the [AutoDock-GPU installation guide](https://github.com/ccsb-scripps/AutoDock-GPU/wiki/Guideline-for-users) to compile it. Once built, add the binary to the `./bin` directory.
+
+The example scripts expect `./bin/autodock_gpu_64wi` and a Meeko `mk_prepare_ligand.py` executable on `PATH`. The `--gpu_id` option indexes the devices visible to PyTorch. The optional SA score uses `gym_molecule/envs/fpscores.pkl.gz` if present and otherwise reads RDKit's `Contrib/SA_Score/fpscores.pkl.gz`.
 
 ## Running Molecular Generation
 We provide two example shell scripts for covalent and non-covalent molecule generation using reinforcement learning guided by docking scores.
@@ -86,6 +105,8 @@ Fragments used to build molecules are stored in:
 ```
 Each text file corresponds to a functional group type (e.g., warhead, linker, etc.).
 
+For covalent docking, MOFF models cysteine addition to C=C bonds. It places sulfur on the β-carbon of alkenes conjugated to a carbonyl or sulfonyl group. For other alkenes, it prefers a terminal carbon and falls back to input order for internal double bonds. This fallback is a modeling heuristic. The product retains the `[CH-2]C` tether used for docking. Warheads without a supported C=C bond, including the alkyne and nitrile entries in `warhead.txt`, are skipped with a warning.
+
 You can change the build logic using:
 
 ```
@@ -106,3 +127,11 @@ Extend to **new protein receptors**:
     * [Covalent docking](https://autodock-vina.readthedocs.io/en/latest/docking_flexible.html)
 
 3. Replace `--receptor_maps`, and optionally `--receptor_pdb`, `--covlent_amino_acid` in the script.
+
+## Acknowledgements
+
+We thank the authors and maintainers of **FREED** and **GCPN** for their open-source work on molecular generation and reinforcement learning. MOFF uses **RDKit** for cheminformatics, **Meeko** for ligand preparation and covalent tethering, and **AutoDock-GPU** for docking.
+
+## License
+
+MOFF's original code is available under the [MIT License](LICENSE). Third-party code and tools retain their respective licenses and copyright notices.

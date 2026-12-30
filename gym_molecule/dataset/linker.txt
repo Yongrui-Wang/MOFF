@@ -10,7 +10,6 @@ N(*)1CC(*)C(*)CC1
 *OC1=C(*)C=C(*)C=C1*
 *C1=CC=C(F)C(*)=C1*
 *NC1=CC(*)=C(*)C(*)=C1
-*C1=CC(*)=C(*)C=C1
 *C1=CC=C(NC2=CC(*)=C(*)N(C)C2=O)N=C1*
 *C1=CC=CC(C2=CC(*)=NC(*)=N2)=C1*
 O=C1C(*)=NC(=CN1C*)C1=CC=CC(*)=C1*

@@ -9,8 +9,6 @@ from gym_molecule.envs.dock_gpu_non import autodock_gpu
 from gym_molecule.envs.rule_of_five import rule_of_five
 from gym_molecule.envs.sascorer import calculateScore
 
-from run_rl import molecule_arg_parser
-
 import numpy as np
 from rdkit import Chem
 from rdkit.Chem import QED, Crippen
@@ -111,7 +109,7 @@ class MoleculeEnv(gym.Env):
 
     def init(self, docking_config=dict(), data_type='zinc', ratios=dict(), reward_step_total=1, is_normalize=0,
              reward_type='crystal', reward_target=0.5, has_scaffold=False, has_feature=False, is_conditional=False,
-             conditional='low', max_action=4, min_action=0, force_final=False, is_covalent=False):
+             conditional='low', max_action=4, min_action=0, force_final=False, is_covalent=False, gnn_type='GCN'):
         '''
         own init function, since gym does not support passing argument
         '''
@@ -120,7 +118,8 @@ class MoleculeEnv(gym.Env):
         self.is_covalent = is_covalent
 
         # init smi
-        self.starting_smi = 'Cl*'
+        self.gnn_type = gnn_type
+        self.starting_smi = '[99Cl]*'
         self.smi = self.starting_smi
 
         self.mol = Chem.MolFromSmiles(self.smi)
@@ -160,7 +159,7 @@ class MoleculeEnv(gym.Env):
         self.Na = Chem.MolFromSmiles('[Na+]')
         self.K = Chem.MolFromSmiles('[K+]')
         self.H = Chem.MolFromSmiles('[H+]')
-        self.Cl = Chem.MolFromSmiles('Cl')
+        self.placeholder = Chem.MolFromSmarts('[99Cl]')
 
         # if is_covalent:
         #     self.warhead_idx = -1
@@ -181,6 +180,7 @@ class MoleculeEnv(gym.Env):
 
     def reset_batch(self):
         self.smile_list = []
+        self.smile_old_list = []
         # self.warhead_idxs = []
 
     def reward_batch(self):
@@ -203,73 +203,30 @@ class MoleculeEnv(gym.Env):
         return calculate_qed_sa(self.smile_list)
 
     def step(self, ac):
-        """
-        Perform a given action
-        :param action:
-        :param action_type:
-        :return: reward of 1 if resulting molecule graph does not exceed valency,
-        -1 if otherwise
-        """
-        ac = ac[0]
+        """Apply one fragment and queue exactly one docking result on termination."""
+        if self.counter >= self.max_action or not get_att_points(self.mol):
+            raise RuntimeError("Episode finished. Call reset() before step().")
 
-        ### init
-        info = {}
-        self.mol_old = copy.deepcopy(self.mol)
-
-        stop = False
-        new = False
-
-        if (self.counter >= self.max_action) or get_att_points(self.mol) == []:
-            new = True
-        else:
-
-            self._add_motif(ac)
-
-
-
-        reward_step = 0.05
-        if self.mol.GetNumAtoms() > self.mol_old.GetNumAtoms():
-            reward_step += 0.05
+        self.mol_old = self.mol
+        self._add_motif(ac[0])
         self.counter += 1
         self.n += 1
-
-        if new:
-            reward = 0
-            # Only store for obs if attachment point exists in o2
-            if get_att_points(self.mol) != []:
-                mol_no_att = self.get_final_mol()
-
-                Chem.SanitizeMol(mol_no_att, sanitizeOps=Chem.SanitizeFlags.SANITIZE_KEKULIZE)
-                smi_no_att = Chem.MolToSmiles(mol_no_att)
-                info['smile'] = smi_no_att
-                # print("smi:", smi_no_att)
-
-                self.smile_list.append(smi_no_att)
-
-                # if self.is_covalent:
-                #     self.warhead_idxs.append(self.warhead_idx)
-
-                # Info for old mol
-                mol_old_no_att = self.get_final_mol_ob(self.mol_old)
-                Chem.SanitizeMol(mol_old_no_att, sanitizeOps=Chem.SanitizeFlags.SANITIZE_KEKULIZE)
-                smi_old_no_att = Chem.MolToSmiles(mol_no_att)
-                info['old_smi'] = smi_old_no_att
-                self.smile_old_list.append(smi_old_no_att)
-
-                stop = True
-            else:
-                stop = False
-
-
-        ### use stepwise reward
+        done = self.counter >= self.max_action or not get_att_points(self.mol)
+        info = {'stop': done}
+        if done:
+            final = self.get_final_mol()
+            previous = self.get_final_mol_ob(self.mol_old)
+            for mol in (final, previous):
+                Chem.SanitizeMol(mol, sanitizeOps=Chem.SanitizeFlags.SANITIZE_KEKULIZE)
+            info['smile'] = Chem.MolToSmiles(final)
+            info['old_smi'] = Chem.MolToSmiles(previous)
+            self.smile_list.append(info['smile'])
+            self.smile_old_list.append(info['old_smi'])
+            reward = 0.0  # External reward is added by ReplayBuffer.rew_store.
         else:
-            reward = reward_step
+            reward = 0.1 if self.mol.GetNumAtoms() > self.mol_old.GetNumAtoms() else 0.05
 
-        info['stop'] = stop
-
-        # get observation
-        ob = self.get_observation()
-        return ob, reward, new, info
+        return self.get_observation(), reward, done, info
 
     def reset(self, smile=None):
         '''
@@ -334,16 +291,8 @@ class MoleculeEnv(gym.Env):
 
         motif = Chem.DeleteSubstructs(motif, self.K)
         next_mol = Chem.ReplaceSubstructs(cur_mol, self.Na, motif, replacementConnectionPoint=motif_atom)[0]
-        if self.n == 0:
-            next_mol = Chem.ReplaceSubstructs(next_mol, self.Cl, Chem.MolFromSmiles("*"))[0]
-        # if self.n == 3:
-        #     next_mol_w = Chem.RWMol(next_mol)
-        #     next_mol_w.AddAtom(self.attach_point.GetAtoms()[0])
-        #     next_mol = next_mol_w.GetMol()
-
-        # To address the state of a completed molecule without available attachment points
-        if self.n == (self.max_action - 1) and get_att_points(next_mol) == []:
-            next_mol = Chem.CombineMols(next_mol, self.attach_point)
+        if self.n == 0 and next_mol.HasSubstructMatch(self.placeholder):
+            next_mol = Chem.ReplaceSubstructs(next_mol, self.placeholder, self.attach_point)[0]
 
         self.mol = next_mol
 
@@ -432,7 +381,7 @@ class MoleculeEnv(gym.Env):
             g.add_edges(ob_adj[0][0], ob_adj[0][1], {'x': ob_adj[1]})
         g.ndata['x'] = ob_node[:, :int(ob_len), :].squeeze(0)
 
-        if molecule_arg_parser().parse_args().gnn_type == "GAT":
+        if self.gnn_type == "GAT":
             g = dgl.add_self_loop(g)
 
         ob['g'] = g
@@ -500,7 +449,7 @@ class MoleculeEnv(gym.Env):
             g.add_edges(ob_adj[0][0], ob_adj[0][1], {'x': ob_adj[1]})
         g.ndata['x'] = ob_node[:, :int(ob_len), :].squeeze(0)
 
-        if molecule_arg_parser().parse_args().gnn_type == "GAT":
+        if self.gnn_type == "GAT":
             g = dgl.add_self_loop(g)
 
         ob['g'] = g

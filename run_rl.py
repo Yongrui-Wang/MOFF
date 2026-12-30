@@ -21,10 +21,8 @@ def set_seed(seed):
 
 def gpu_setup(use_gpu, gpu_id):
     if torch.cuda.is_available() and use_gpu:
-        os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)  
-        print('cuda available with GPU:',torch.cuda.get_device_name(0))
-        device = torch.device("cuda:"+str(gpu_id))
+        device = torch.device(f"cuda:{gpu_id}")
+        print('cuda available with GPU:', torch.cuda.get_device_name(device))
     else:
         print('cuda not available')
         device = torch.device("cpu")
@@ -40,19 +38,10 @@ def train(args,seed,writer=None):
     workerseed = args.seed
     set_seed(workerseed)
     
-    # device
-    gpu_use = False
-    gpu_id = None
-    if args.gpu_id is not None:
-        gpu_id = int(args.gpu_id)
-        gpu_use = True
-
-    device = gpu_setup(gpu_use, gpu_id)
-
     env = gym.make('molecule-v0')
     env.init(docking_config=args.docking_config, ratios = args.ratios, reward_step_total=args.reward_step_total,
              is_normalize=args.normalize_adj,has_feature=bool(args.has_feature),max_action=args.max_action,
-             min_action=args.min_action,is_covalent=bool(args.is_covalent))
+             min_action=args.min_action,is_covalent=bool(args.is_covalent), gnn_type=args.gnn_type)
     env.seed(workerseed)
 
 
@@ -126,7 +115,7 @@ def molecule_arg_parser():
     parser.add_argument('--load_step', type=int, default=250)
     
     # graph embedding
-    parser.add_argument('--gnn_type', type=str, default='CCN')
+    parser.add_argument('--gnn_type', type=str, default='GCN')
     parser.add_argument('--gnn_aggregate', type=str, default='sum')
     parser.add_argument('--emb_size', type=int, default=64)
     parser.add_argument('--has_residual', type=int, default=0)

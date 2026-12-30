@@ -18,7 +18,7 @@ def reduce_mean(nodes):
 
 def reduce_sum(nodes):
     accum = torch.sum(nodes.mailbox['m'], 1)
-    return {'ft': accum}
+    return {'x': accum}
 
 class GCNLayer(nn.Module):
     def __init__(self, in_channels,

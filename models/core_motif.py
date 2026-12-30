@@ -80,11 +80,11 @@ class GNNActorCritic(nn.Module):
         with torch.no_grad():
             o_g, o_n_emb, o_g_emb = self.embed(obs)
             cands = self.embed(deepcopy(self.cand))
-            a, _, _ = self.pi(o_g_emb, o_n_emb, o_g, cands, deterministic)
+            a, _, _ = self.pi(o_g_emb, o_n_emb, o_g, cands, self.env.n, deterministic)
         return a
 
 class GNNQFunction(nn.Module):
-    def __init__(self, args, override_seed=False):
+    def __init__(self, args, override_seed=False, paper_vocab=False):
         super().__init__()
         if override_seed:
             seed = args.seed + 1
@@ -97,7 +97,19 @@ class GNNQFunction(nn.Module):
         self.max_action2 = len(ATOM_VOCAB)
         self.max_action_stop = 2
 
-        self.d = 2 * args.emb_size + len(FRAG_VOCAB) + 80 
+        vocab_size = len(FRAG_VOCAB)
+        paper_indices = None
+        if paper_vocab:
+            # v1.0-jcim2025 had duplicate rows 13 (linker), 53 and 58
+            # (othergroup). Keep each motif's first column in the original Q input.
+            if VOCAB_NUM not in ([34, 48, 17, 58], [34, 48, 58]):
+                raise ValueError("Paper checkpoints require the bundled fragment libraries")
+            vocab_size += 3
+            other_start = vocab_size - 60
+            duplicates = {34 + 12, other_start + 52, other_start + 57}
+            paper_indices = torch.tensor([i for i in range(vocab_size) if i not in duplicates])
+        self.register_buffer('paper_indices', paper_indices, persistent=False)
+        self.d = 2 * args.emb_size + vocab_size + 80
         self.out_dim = 1
         
         self.qpred_layer = nn.Sequential(
@@ -106,6 +118,9 @@ class GNNQFunction(nn.Module):
                             nn.Linear(int(self.d//2), self.out_dim, bias=True))
     
     def forward(self, graph_emb, ac_first_prob, ac_second_hot, ac_third_prob):
+        if self.paper_indices is not None:
+            expanded = ac_second_hot.new_zeros((ac_second_hot.size(0), ac_second_hot.size(1) + 3))
+            ac_second_hot = expanded.index_copy(1, self.paper_indices, ac_second_hot)
         emb_state_action = torch.cat([graph_emb, ac_first_prob, ac_second_hot, ac_third_prob], dim=-1).contiguous()
         qpred = self.qpred_layer(emb_state_action)
         return qpred
@@ -261,7 +276,7 @@ class SFSPolicy(nn.Module):
             first_stack = []
             first_ac_stack = []
             for i, node_emb_i in enumerate(torch.split(att_emb, att_len, dim=0)):
-                ac_first_hot_i = self.gumbel_softmax(ac_first_prob[i], tau=self.tau, hard=True, dim=0).transpose(0,1)
+                ac_first_hot_i = self.gumbel_softmax(log_ac_first_prob[i], tau=self.tau, hard=True, dim=0).transpose(0,1)
                 ac_first_i = torch.argmax(ac_first_hot_i, dim=-1)
                 first_stack.append(torch.matmul(ac_first_hot_i, node_emb_i))
                 first_ac_stack.append(ac_first_i)
@@ -283,7 +298,7 @@ class SFSPolicy(nn.Module):
                                     for i, log_ac_first_prob_i in enumerate(log_ac_first_prob)], dim=0).contiguous()
             
         else:            
-            ac_first_hot = self.gumbel_softmax(ac_first_prob, tau=self.tau, hard=True, dim=0).transpose(0,1)
+            ac_first_hot = self.gumbel_softmax(log_ac_first_prob, tau=self.tau, hard=True, dim=0).transpose(0,1)
             ac_first = torch.argmax(ac_first_hot, dim=-1)
             emb_first = torch.matmul(ac_first_hot, att_emb)
             ac_first_prob = torch.cat([ac_first_prob, ac_first_prob.new_zeros(
@@ -306,18 +321,15 @@ class SFSPolicy(nn.Module):
 
         logit_mask_second = self.mask(logit_second, n)  # mask invaild actions
 
-        ac_second_prob = F.softmax(logit_mask_second, dim=-1) + 1e-8
-        log_ac_second_prob = ac_second_prob.log()
+        log_ac_second_prob = F.log_softmax(logit_mask_second, dim=-1)
+        ac_second_prob = log_ac_second_prob.exp()
         
-        ac_second_hot = self.gumbel_softmax(ac_second_prob, tau=self.tau, hard=True, g_ratio=1e-3)                                    
+        ac_second_hot = self.gumbel_softmax(log_ac_second_prob, tau=self.tau, hard=True, g_ratio=1e-3)
         emb_second = torch.matmul(ac_second_hot, cand_graph_emb)
         ac_second = torch.argmax(ac_second_hot, dim=-1)
 
-        # Print gumbel otuput
-        ac_second_gumbel = self.gumbel_softmax(ac_second_prob, tau=self.tau, hard=False, g_ratio=1e-3)                                    
-        
         # ===============================  
-        # step 4 : where to add on motif
+        # step 3 : where to add on motif
         # ===============================
         # Select att points from candidate
         cand_att_emb = torch.masked_select(cand_node_emb, cand_att_mask.unsqueeze(-1))
@@ -356,7 +368,7 @@ class SFSPolicy(nn.Module):
             third_stack = []
             third_ac_stack = []
             for i, node_emb_i in enumerate(torch.split(emb_cat_ac3, ac3_att_len, dim=0)):
-                ac_third_hot_i = self.gumbel_softmax(ac_third_prob[i], tau=self.tau, hard=True, dim=-1)
+                ac_third_hot_i = self.gumbel_softmax(log_ac_third_prob[i], tau=self.tau, hard=True, dim=-1)
                 ac_third_i = torch.argmax(ac_third_hot_i, dim=-1)
                 third_stack.append(torch.matmul(ac_third_hot_i, node_emb_i))
                 third_ac_stack.append(ac_third_i)
@@ -377,7 +389,7 @@ class SFSPolicy(nn.Module):
                                     for i, log_ac_third_prob_i in enumerate(log_ac_third_prob)], dim=0).contiguous()
 
         else:
-            ac_third_hot = self.gumbel_softmax(ac_third_prob, tau=self.tau, hard=True, dim=-1)
+            ac_third_hot = self.gumbel_softmax(log_ac_third_prob, tau=self.tau, hard=True, dim=-1)
             ac_third = torch.argmax(ac_third_hot, dim=-1)
             emb_third = torch.matmul(ac_third_hot, emb_cat_ac3)
             
@@ -446,12 +458,13 @@ class SFSPolicy(nn.Module):
         logit_second = self.action2_layers[3](emb_cat).squeeze(-1)
         logit_mask_second = self.mask(logit_second, n) # maslogit_second = {Tensor}  Show Valuek invaild actions
 
-        ac_second_prob = F.softmax(logit_mask_second, dim=-1) + 1e-8
-        log_ac_second_prob = ac_second_prob.log()
+        log_ac_second_prob = F.log_softmax(logit_mask_second, dim=-1)
+        ac_second_prob = log_ac_second_prob.exp()
         
-        ac_second_hot = self.gumbel_softmax(ac_second_prob, tau=self.tau, hard=True, g_ratio=1e-3)                                    
+        # Exploration already chose a motif. Condition the third head on that choice.
+        ac_second = torch.as_tensor(ac[1], device=cand_graph_emb.device, dtype=torch.long).view(1)
+        ac_second_hot = F.one_hot(ac_second, self.motif_type_num).to(cand_graph_emb.dtype)
         emb_second = torch.matmul(ac_second_hot, cand_graph_emb)
-        ac_second = torch.argmax(ac_second_hot, dim=-1)
 
         # ===============================  
         # step 3 : where to add on motif

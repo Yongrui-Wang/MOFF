@@ -194,4 +194,3 @@ dependencies:
     - torch-geometric==2.4.0
     - tqdm==4.66.1
     - zipp==3.17.0
-prefix: /home/ibmc-2/anaconda3/envs/moff

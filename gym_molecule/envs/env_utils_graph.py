@@ -28,9 +28,6 @@ FRAG_W_VOCAB = open('./gym_molecule/dataset/warhead.txt','r').readlines()
 if molecule_arg_parser().parse_args().is_covalent:
     FRAG_W_VOCAB, ligsmiles, ligindiecs, smis_fail = processing(FRAG_W_VOCAB)
 
-    print('These warheads cannot react covalently and will be removed：', smis_fail)
-    # exc_warhead_idx = len(FRAG_H_VOCAB + FRAG_HG_VOCAB + FRAG_L_VOCAB)
-
     FRAG_VOCAB = FRAG_H_VOCAB + FRAG_L_VOCAB + FRAG_W_VOCAB + FRAG_O_VOCAB
     VOCAB_NUM = [len(FRAG_H_VOCAB), len(FRAG_L_VOCAB),
                  len(FRAG_W_VOCAB), len(FRAG_O_VOCAB)]
